@@ -519,8 +519,7 @@ func TestSortKeyDeleteLockOnRelease(t *testing.T) {
 func TestSortKeyCustomRefreshPeriod(t *testing.T) {
 	t.Parallel()
 	svc := dynamodb.NewFromConfig(defaultConfig(t))
-	var buf bytes.Buffer
-	logger := log.New(&buf, "", 0)
+	logger := newBufferedLogger(t)
 	c, err := dynamolock.New(svc,
 		sortKeyTable,
 		dynamolock.WithLeaseDuration(3*time.Second),
@@ -544,7 +543,7 @@ func TestSortKeyCustomRefreshPeriod(t *testing.T) {
 	defer func() { _ = lockedItem.Close(context.Background()) }()
 
 	_, _ = c.AcquireLock(context.Background(), "custom-refresh-period", dynamolock.WithRefreshPeriod(100*time.Millisecond))
-	if !strings.Contains(buf.String(), "Sleeping for a refresh period of  100ms") {
+	if !strings.Contains(logger.String(), "Sleeping for a refresh period of  100ms") {
 		t.Fatal("did not honor refreshPeriod")
 	}
 }
