@@ -5,7 +5,7 @@ test-race: local-dynamodb
 	go test -race -count=1000
 
 linters:
-	go run -mod=readonly github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run --fix --default=none \
+	go run -mod=readonly github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --fix --default=none \
 		-E "errcheck" \
 		-E "errname" \
 		-E "errorlint" \
@@ -34,4 +34,3 @@ local-dynamodb: check-java
 		curl -fL -o local-dynamodb/latest.zip https://s3.us-west-2.amazonaws.com/dynamodb-local/dynamodb_local_latest.zip; \
 		unzip -oq local-dynamodb/latest.zip -d local-dynamodb; \
 	fi
-
