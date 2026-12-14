@@ -947,14 +947,17 @@ func (c *Client) releaseLock(ctx context.Context, lockItem *Lock, opts ...Releas
 		return ErrOwnerMismatched
 	}
 
-	lockItem.semaphore.Lock()
-	defer lockItem.semaphore.Unlock()
+	lockItem.requestMu.Lock()
+	defer lockItem.requestMu.Unlock()
 
+	lockItem.semaphore.Lock()
 	lockItem.isReleased = true
+	rvn := lockItem.recordVersionNumber
+	lockItem.semaphore.Unlock()
 	c.locks.CompareAndDelete(lockItem.uniqueIdentifier(), lockItem)
 
 	key := c.getItemKeys(lockItem)
-	ownershipLockCond := ownershipLockCondition(c.partitionKeyName, lockItem.recordVersionNumber, lockItem.ownerName)
+	ownershipLockCond := ownershipLockCondition(c.partitionKeyName, rvn, lockItem.ownerName)
 	if deleteLock {
 		err := c.deleteLock(ctx, ownershipLockCond, key)
 		if err != nil {
@@ -1117,8 +1120,8 @@ func (c *Client) lockSessionMonitorChecker(ctx context.Context, monitorName stri
 	go func() {
 		defer c.sessionMonitorCancellations.Delete(monitorName)
 		for {
+			isExpired := lock.IsExpired()
 			lock.semaphore.Lock()
-			isExpired := lock.isExpired()
 			timeUntilDangerZone := lock.timeUntilDangerZoneEntered()
 			lock.semaphore.Unlock()
 			if isExpired {

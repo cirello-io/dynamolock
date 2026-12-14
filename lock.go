@@ -28,7 +28,12 @@ import (
 
 // Lock item properly speaking.
 type Lock struct {
+	// semaphore guards the fields below. It must never be held across a
+	// request to DynamoDB, so that IsExpired answers promptly while the
+	// lease is valid.
 	semaphore sync.Mutex
+	// requestMu serializes heartbeats and release, which send requests.
+	requestMu sync.Mutex
 
 	client       *Client
 	partitionKey string
@@ -70,10 +75,23 @@ func (l *Lock) uniqueIdentifier() string {
 }
 
 // IsExpired returns if the lock is expired, released, or neither.
+//
+// It answers at once while the lease is valid. Once the lease has run out, it
+// waits for an in-flight heartbeat or release to finish before answering: a
+// heartbeat sent before the lease ran out can still renew it, and an expired
+// answer must be final.
 func (l *Lock) IsExpired() bool {
 	if l == nil {
 		return true
 	}
+	l.semaphore.Lock()
+	expired := l.isExpired()
+	l.semaphore.Unlock()
+	if !expired {
+		return false
+	}
+	l.requestMu.Lock()
+	defer l.requestMu.Unlock()
 	l.semaphore.Lock()
 	defer l.semaphore.Unlock()
 	return l.isExpired()
@@ -120,14 +138,14 @@ func (l *Lock) IsAlmostExpired() (bool, error) {
 	if l == nil {
 		return false, ErrLockAlreadyReleased
 	}
-	l.semaphore.Lock()
-	defer l.semaphore.Unlock()
 	if l.sessionMonitor == nil {
 		return false, ErrSessionMonitorNotSet
 	}
-	if l.isExpired() {
+	if l.IsExpired() {
 		return false, ErrLockAlreadyReleased
 	}
+	l.semaphore.Lock()
+	defer l.semaphore.Unlock()
 	t := l.timeUntilDangerZoneEntered()
 	return t <= 0, nil
 }

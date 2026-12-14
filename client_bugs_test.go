@@ -138,3 +138,122 @@ func TestReleaseStaleLockKeepsHeartbeatsOfCurrentLock(t *testing.T) {
 		t.Fatal("heartbeats of the current lock stopped after releasing a stale lock")
 	}
 }
+
+func TestIsExpiredDoesNotWaitForInFlightHeartbeat(t *testing.T) {
+	t.Parallel()
+	svc := &interceptedDynamoDBClient{
+		DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
+	}
+	c, err := dynamolock.New(svc,
+		"locksIsExpiredInFlight",
+		dynamolock.WithLeaseDuration(10*time.Second),
+		dynamolock.WithOwnerName("TestIsExpiredInFlight"),
+		dynamolock.DisableHeartbeat(),
+		dynamolock.WithPartitionKeyName("key"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.CreateTable(context.Background(), "locksIsExpiredInFlight",
+		dynamolock.WithProvisionedThroughput(&types.ProvisionedThroughput{
+			ReadCapacityUnits:  aws.Int64(5),
+			WriteCapacityUnits: aws.Int64(5),
+		}),
+		dynamolock.WithCustomPartitionKeyName("key"),
+	)
+	lock, err := c.AcquireLock(context.Background(), "is-expired-in-flight")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inFlight := make(chan struct{})
+	proceed := make(chan struct{})
+	svc.updateItemPost = func(out *dynamodb.UpdateItemOutput, err error) (*dynamodb.UpdateItemOutput, error) {
+		close(inFlight)
+		<-proceed
+		return out, err
+	}
+	heartbeatDone := make(chan error, 1)
+	go func() { heartbeatDone <- c.SendHeartbeat(context.Background(), lock) }()
+	<-inFlight
+
+	answered := make(chan bool, 1)
+	go func() { answered <- lock.IsExpired() }()
+	select {
+	case expired := <-answered:
+		if expired {
+			t.Error("lock reported as expired in the middle of its lease")
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("IsExpired is blocked behind the in-flight heartbeat")
+	}
+	close(proceed)
+	if err := <-heartbeatDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A heartbeat sent before the lease ran out can still renew it, so while it is
+// in flight IsExpired must not report the lock as expired, and Close must not
+// skip the release.
+func TestIsExpiredIsFinalWhileHeartbeatInFlight(t *testing.T) {
+	t.Parallel()
+	svc := &interceptedDynamoDBClient{
+		DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
+	}
+	const leaseDuration = 2 * time.Second
+	c, err := dynamolock.New(svc,
+		"locksIsExpiredFinal",
+		dynamolock.WithLeaseDuration(leaseDuration),
+		dynamolock.WithOwnerName("TestIsExpiredFinal"),
+		dynamolock.DisableHeartbeat(),
+		dynamolock.WithPartitionKeyName("key"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.CreateTable(context.Background(), "locksIsExpiredFinal",
+		dynamolock.WithProvisionedThroughput(&types.ProvisionedThroughput{
+			ReadCapacityUnits:  aws.Int64(5),
+			WriteCapacityUnits: aws.Int64(5),
+		}),
+		dynamolock.WithCustomPartitionKeyName("key"),
+	)
+	acquiredAt := time.Now()
+	lock, err := c.AcquireLock(context.Background(), "is-expired-final")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inFlight := make(chan struct{})
+	proceed := make(chan struct{})
+	svc.updateItemPost = func(out *dynamodb.UpdateItemOutput, err error) (*dynamodb.UpdateItemOutput, error) {
+		close(inFlight)
+		<-proceed
+		return out, err
+	}
+	time.Sleep(leaseDuration * 3 / 4)
+	heartbeatDone := make(chan error, 1)
+	go func() { heartbeatDone <- c.SendHeartbeat(context.Background(), lock) }()
+	<-inFlight
+	svc.updateItemPost = nil
+	time.Sleep(time.Until(acquiredAt.Add(leaseDuration + leaseDuration/4)))
+
+	answered := make(chan bool, 1)
+	go func() { answered <- lock.IsExpired() }()
+	select {
+	case <-answered:
+		t.Fatal("IsExpired answered while a heartbeat that can renew the lease was in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(proceed)
+	if err := <-heartbeatDone; err != nil {
+		t.Fatal(err)
+	}
+	if <-answered {
+		t.Fatal("lock reported as expired although the in-flight heartbeat renewed it")
+	}
+	if err := lock.Close(context.Background()); err != nil {
+		t.Fatal("Close did not release the renewed lock:", err)
+	}
+}
