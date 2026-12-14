@@ -24,9 +24,7 @@ import (
 	"time"
 
 	dynamolock "cirello.io/dynamolock/v5"
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
 // TestHeartbeatRetryKeepsLeaseStart checks that a heartbeat retry, sent after
@@ -44,27 +42,15 @@ func TestHeartbeatRetryKeepsLeaseStart(t *testing.T) {
 	svc := &interceptedDynamoDBClient{
 		DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
 	}
-	newClient := func(s dynamolock.DynamoDBClient, owner string) *dynamolock.Client {
-		t.Helper()
-		c, err := dynamolock.New(s, table,
-			dynamolock.WithLeaseDuration(lease),
-			dynamolock.WithOwnerName(owner),
-			dynamolock.DisableHeartbeat(),
-			dynamolock.WithPartitionKeyName("key"),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
-	a := newClient(svc, "TestHeartbeatRetryKeepsLeaseStart#a")
-	b := newClient(dynamodb.NewFromConfig(defaultConfig(t)), "TestHeartbeatRetryKeepsLeaseStart#b")
-	_, _ = a.CreateTable(context.Background(), table,
-		dynamolock.WithProvisionedThroughput(&types.ProvisionedThroughput{
-			ReadCapacityUnits:  aws.Int64(5),
-			WriteCapacityUnits: aws.Int64(5),
-		}),
-		dynamolock.WithCustomPartitionKeyName("key"),
+	a := newClientWithTable(t, svc, table,
+		dynamolock.WithLeaseDuration(lease),
+		dynamolock.WithOwnerName("TestHeartbeatRetryKeepsLeaseStart#a"),
+		dynamolock.DisableHeartbeat(),
+	)
+	b := newClientWithTable(t, dynamodb.NewFromConfig(defaultConfig(t)), table,
+		dynamolock.WithLeaseDuration(lease),
+		dynamolock.WithOwnerName("TestHeartbeatRetryKeepsLeaseStart#b"),
+		dynamolock.DisableHeartbeat(),
 	)
 	lockA, err := a.AcquireLock(context.Background(), "k")
 	if err != nil {
