@@ -38,6 +38,7 @@ type sendHeartbeatOptions struct {
 	retries        int
 	retriesWait    time.Duration
 	matchOwnerOnly bool
+	firstSentAt    time.Time
 }
 
 // DeleteData removes the Lock data on heartbeat.
@@ -147,7 +148,13 @@ func (c *Client) sendHeartbeat(
 		ExpressionAttributeValues: updateExpr.Values(),
 	}
 
-	lastUpdateOfLock := time.Now()
+	// A retry keeps the send time of the first attempt: that attempt may
+	// have landed, and a waiter dates the lease from when it first saw the
+	// new record version number, which is after that send.
+	if options.firstSentAt.IsZero() {
+		options.firstSentAt = time.Now()
+	}
+	lastUpdateOfLock := options.firstSentAt
 
 	_, err := c.dynamoDB.UpdateItem(ctx, updateItemInput)
 	if err != nil {
