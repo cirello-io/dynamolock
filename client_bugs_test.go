@@ -94,3 +94,128 @@ func TestIssue56(t *testing.T) {
 		t.Fatal("did not achieve expected count:", count)
 	}
 }
+
+func TestReleaseStaleLockKeepsHeartbeatsOfCurrentLock(t *testing.T) {
+	t.Parallel()
+	c := newClientWithTable(t, dynamodb.NewFromConfig(defaultConfig(t)), "locksStaleRelease",
+		dynamolock.WithLeaseDuration(3*time.Second),
+		dynamolock.WithHeartbeatPeriod(500*time.Millisecond),
+		dynamolock.WithOwnerName("TestReleaseStaleLock"),
+	)
+	defer func() { _ = c.Close(context.Background()) }()
+
+	stale, err := c.AcquireLock(context.Background(), "stale-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReleaseLock(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	current, err := c.AcquireLock(context.Background(), "stale-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var condFailed *types.ConditionalCheckFailedException
+	if ok, err := c.ReleaseLock(context.Background(), stale); ok || !errors.As(err, &condFailed) {
+		t.Fatal("releasing the stale lock again: got", ok, err, "want a failed condition")
+	}
+
+	time.Sleep(5 * time.Second)
+	if current.IsExpired() {
+		t.Fatal("heartbeats of the current lock stopped after releasing a stale lock")
+	}
+}
+
+func TestIsExpiredDoesNotWaitForInFlightHeartbeat(t *testing.T) {
+	t.Parallel()
+	t.Run("answers mid lease", func(t *testing.T) {
+		t.Parallel()
+		svc := &interceptedDynamoDBClient{
+			DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
+		}
+		c := newClientWithTable(t, svc, "locksIsExpiredInFlight",
+			dynamolock.WithLeaseDuration(10*time.Second),
+			dynamolock.WithOwnerName("TestIsExpiredInFlight"),
+			dynamolock.DisableHeartbeat(),
+		)
+		lock, err := c.AcquireLock(context.Background(), "is-expired-in-flight")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inFlight := make(chan struct{})
+		proceed := make(chan struct{})
+		svc.updateItemPost = func(out *dynamodb.UpdateItemOutput, err error) (*dynamodb.UpdateItemOutput, error) {
+			close(inFlight)
+			<-proceed
+			return out, err
+		}
+		heartbeatDone := make(chan error, 1)
+		go func() { heartbeatDone <- c.SendHeartbeat(context.Background(), lock) }()
+		<-inFlight
+
+		answered := make(chan bool, 1)
+		go func() { answered <- lock.IsExpired() }()
+		select {
+		case expired := <-answered:
+			if expired {
+				t.Error("lock reported as expired in the middle of its lease")
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("IsExpired is blocked behind the in-flight heartbeat")
+		}
+		close(proceed)
+		if err := <-heartbeatDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("waits past lease", func(t *testing.T) {
+		t.Parallel()
+		svc := &interceptedDynamoDBClient{
+			DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
+		}
+		const leaseDuration = 2 * time.Second
+		c := newClientWithTable(t, svc, "locksIsExpiredFinal",
+			dynamolock.WithLeaseDuration(leaseDuration),
+			dynamolock.WithOwnerName("TestIsExpiredFinal"),
+			dynamolock.DisableHeartbeat(),
+		)
+		acquiredAt := time.Now()
+		lock, err := c.AcquireLock(context.Background(), "is-expired-final")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inFlight := make(chan struct{})
+		proceed := make(chan struct{})
+		svc.updateItemPost = func(out *dynamodb.UpdateItemOutput, err error) (*dynamodb.UpdateItemOutput, error) {
+			close(inFlight)
+			<-proceed
+			return out, err
+		}
+		time.Sleep(leaseDuration * 3 / 4)
+		heartbeatDone := make(chan error, 1)
+		go func() { heartbeatDone <- c.SendHeartbeat(context.Background(), lock) }()
+		<-inFlight
+		svc.updateItemPost = nil
+		time.Sleep(time.Until(acquiredAt.Add(leaseDuration + leaseDuration/4)))
+
+		answered := make(chan bool, 1)
+		go func() { answered <- lock.IsExpired() }()
+		select {
+		case <-answered:
+			t.Fatal("IsExpired answered while a heartbeat that can renew the lease was in flight")
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(proceed)
+		if err := <-heartbeatDone; err != nil {
+			t.Fatal(err)
+		}
+		if <-answered {
+			t.Fatal("lock reported as expired although the in-flight heartbeat renewed it")
+		}
+		if err := lock.Close(context.Background()); err != nil {
+			t.Fatal("Close did not release the renewed lock:", err)
+		}
+	})
+}

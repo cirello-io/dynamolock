@@ -38,6 +38,7 @@ type sendHeartbeatOptions struct {
 	retries        int
 	retriesWait    time.Duration
 	matchOwnerOnly bool
+	firstSentAt    time.Time
 }
 
 // DeleteData removes the Lock data on heartbeat.
@@ -88,9 +89,11 @@ func (c *Client) SendHeartbeat(ctx context.Context, lockItem *Lock, opts ...Send
 	for _, opt := range opts {
 		opt(sho)
 	}
+	lockItem.requestMu.Lock()
+	defer lockItem.requestMu.Unlock()
 	lockItem.semaphore.Lock()
-	defer lockItem.semaphore.Unlock()
 	currentRVN := lockItem.recordVersionNumber
+	lockItem.semaphore.Unlock()
 	if currentRVN == "" {
 		return ErrReadOnlyLockHeartbeat
 	}
@@ -102,7 +105,7 @@ func (c *Client) SendHeartbeat(ctx context.Context, lockItem *Lock, opts ...Send
 		err = c.retryHeartbeat(ctx, err, sho, currentRVN, targetRVN)
 		err = parseDynamoDBError(err, "already acquired lock, stopping heartbeats")
 		if errors.As(err, new(*LockNotGrantedError)) {
-			c.locks.Delete(lockItem.uniqueIdentifier())
+			c.locks.CompareAndDelete(lockItem.uniqueIdentifier(), lockItem)
 		}
 		return err
 	}
@@ -117,7 +120,10 @@ func (c *Client) sendHeartbeat(
 	leaseDuration := c.leaseDuration
 	lockItem := options.lockItem
 
-	if lockItem.isExpired() || lockItem.ownerName != c.ownerName || lockItem.isReleased {
+	lockItem.semaphore.Lock()
+	notGranted := lockItem.isExpired() || lockItem.ownerName != c.ownerName || lockItem.isReleased
+	lockItem.semaphore.Unlock()
+	if notGranted {
 		return &LockNotGrantedError{msg: "cannot send heartbeat because lock is not granted"}
 	}
 
@@ -147,14 +153,22 @@ func (c *Client) sendHeartbeat(
 		ExpressionAttributeValues: updateExpr.Values(),
 	}
 
-	lastUpdateOfLock := time.Now()
+	// A retry keeps the send time of the first attempt: that attempt may
+	// have landed, and a waiter dates the lease from when it first saw the
+	// new record version number, which is after that send.
+	if options.firstSentAt.IsZero() {
+		options.firstSentAt = time.Now()
+	}
+	lastUpdateOfLock := options.firstSentAt
 
 	_, err := c.dynamoDB.UpdateItem(ctx, updateItemInput)
 	if err != nil {
 		return err
 	}
 
+	lockItem.semaphore.Lock()
 	lockItem.updateRVN(targetRecordVersionNumber, lastUpdateOfLock, leaseDuration)
+	lockItem.semaphore.Unlock()
 	return nil
 }
 
