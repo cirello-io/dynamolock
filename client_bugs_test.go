@@ -219,3 +219,56 @@ func TestIsExpiredDoesNotWaitForInFlightHeartbeat(t *testing.T) {
 		}
 	})
 }
+
+func TestDelayedReleaseKeepsSessionMonitorOfCurrentLock(t *testing.T) {
+	t.Parallel()
+	svc := &interceptedDynamoDBClient{
+		DynamoDBClient: dynamodb.NewFromConfig(defaultConfig(t)),
+	}
+	c := newClientWithTable(t, svc, "locksDelayedRelease",
+		dynamolock.WithLeaseDuration(3*time.Second),
+		dynamolock.WithOwnerName("TestDelayedRelease"),
+		dynamolock.DisableHeartbeat(),
+	)
+	previous, err := c.AcquireLock(context.Background(), "delayed-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	landed := make(chan struct{})
+	answer := make(chan struct{})
+	var once sync.Once
+	svc.updateItemPost = func(out *dynamodb.UpdateItemOutput, err error) (*dynamodb.UpdateItemOutput, error) {
+		once.Do(func() {
+			close(landed)
+			<-answer
+		})
+		return out, err
+	}
+	released := make(chan error, 1)
+	go func() {
+		_, err := c.ReleaseLock(context.Background(), previous)
+		released <- err
+	}()
+	<-landed
+
+	dangerZone := make(chan struct{})
+	current, err := c.AcquireLock(context.Background(), "delayed-release",
+		dynamolock.WithSessionMonitor(500*time.Millisecond, func() { close(dangerZone) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(answer)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dangerZone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releasing the previous lock stopped the session monitor of the current one")
+	}
+	if _, err := c.ReleaseLock(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+}

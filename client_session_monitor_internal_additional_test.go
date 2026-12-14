@@ -54,3 +54,40 @@ func TestLockSessionMonitorChecker_ContextCanceled(t *testing.T) {
 	cancel()
 	time.Sleep(10 * time.Millisecond)
 }
+
+func TestSessionMonitorCancellationIsPerLock(t *testing.T) {
+	t.Parallel()
+
+	c := &Client{
+		logger: &contextLoggerAdapter{
+			logger: log.New(io.Discard, "", 0),
+		},
+	}
+	newLock := func() *Lock {
+		return &Lock{
+			partitionKey:   "k",
+			sessionMonitor: &sessionMonitor{safeTime: time.Hour, callback: func() {}},
+			lookupTime:     time.Now(),
+			leaseDuration:  2 * time.Hour,
+		}
+	}
+	previous, current := newLock(), newLock()
+	c.tryAddSessionMonitor(previous)
+	c.tryAddSessionMonitor(current)
+
+	c.removeKillSessionMonitor(previous)
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, ok := c.sessionMonitorCancellations.Load(previous); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the previous session monitor did not stop")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, ok := c.sessionMonitorCancellations.Load(current); !ok {
+		t.Fatal("stopping the previous session monitor dropped the current one")
+	}
+	c.removeKillSessionMonitor(current)
+}

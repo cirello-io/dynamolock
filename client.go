@@ -90,7 +90,7 @@ type Client struct {
 	heartbeatPeriod             time.Duration
 	ownerName                   string
 	locks                       internalsync.Map[string, *Lock]
-	sessionMonitorCancellations internalsync.Map[string, context.CancelFunc]
+	sessionMonitorCancellations internalsync.Map[*Lock, context.CancelFunc]
 
 	logger ContextLogger
 
@@ -612,7 +612,7 @@ func (c *Client) registerLock(
 	}
 
 	c.locks.Store(lockItem.uniqueIdentifier(), lockItem)
-	c.tryAddSessionMonitor(lockItem.uniqueIdentifier(), lockItem)
+	c.tryAddSessionMonitor(lockItem)
 	return lockItem
 }
 
@@ -969,7 +969,7 @@ func (c *Client) releaseLock(ctx context.Context, lockItem *Lock, opts ...Releas
 			return err
 		}
 	}
-	c.removeKillSessionMonitor(lockItem.uniqueIdentifier())
+	c.removeKillSessionMonitor(lockItem)
 	return nil
 }
 
@@ -1100,16 +1100,16 @@ func (c *Client) Close(ctx context.Context) error {
 	return err
 }
 
-func (c *Client) tryAddSessionMonitor(lockName string, lock *Lock) {
+func (c *Client) tryAddSessionMonitor(lock *Lock) {
 	if lock.sessionMonitor != nil && lock.sessionMonitor.callback != nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		c.lockSessionMonitorChecker(ctx, lockName, lock)
-		c.sessionMonitorCancellations.Store(lockName, cancel)
+		c.sessionMonitorCancellations.Store(lock, cancel)
+		c.lockSessionMonitorChecker(ctx, lock.uniqueIdentifier(), lock)
 	}
 }
 
-func (c *Client) removeKillSessionMonitor(monitorName string) {
-	cancel, ok := c.sessionMonitorCancellations.Load(monitorName)
+func (c *Client) removeKillSessionMonitor(lock *Lock) {
+	cancel, ok := c.sessionMonitorCancellations.Load(lock)
 	if !ok {
 		return
 	}
@@ -1118,7 +1118,7 @@ func (c *Client) removeKillSessionMonitor(monitorName string) {
 
 func (c *Client) lockSessionMonitorChecker(ctx context.Context, monitorName string, lock *Lock) {
 	go func() {
-		defer c.sessionMonitorCancellations.Delete(monitorName)
+		defer c.sessionMonitorCancellations.Delete(lock)
 		for {
 			isExpired := lock.IsExpired()
 			lock.semaphore.Lock()
