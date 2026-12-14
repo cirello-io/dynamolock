@@ -951,7 +951,7 @@ func (c *Client) releaseLock(ctx context.Context, lockItem *Lock, opts ...Releas
 	defer lockItem.semaphore.Unlock()
 
 	lockItem.isReleased = true
-	c.locks.Delete(lockItem.uniqueIdentifier())
+	c.locks.CompareAndDelete(lockItem.uniqueIdentifier(), lockItem)
 
 	key := c.getItemKeys(lockItem)
 	ownershipLockCond := ownershipLockCondition(c.partitionKeyName, lockItem.recordVersionNumber, lockItem.ownerName)

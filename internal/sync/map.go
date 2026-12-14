@@ -36,6 +36,12 @@ func (m *Map[K, V]) Delete(key K) {
 	m.syncmap.Delete(key)
 }
 
+// CompareAndDelete deletes the entry for key only if it is currently mapped to
+// old. V must be comparable at run time.
+func (m *Map[K, V]) CompareAndDelete(key K, old V) bool {
+	return m.syncmap.CompareAndDelete(key, old)
+}
+
 func (m *Map[K, V]) Load(key K) (value V, ok bool) {
 	v, ok := m.syncmap.Load(key)
 	if v != nil {

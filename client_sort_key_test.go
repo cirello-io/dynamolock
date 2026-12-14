@@ -124,7 +124,7 @@ func TestSortKeyClientBasicFlow(t *testing.T) {
 		t.Fatal("expected to fail to grab the lock")
 	}
 
-	_, _ = c.ReleaseLock(context.Background(), lockedItem, dynamolock.WithDeleteLock(true))
+	_, _ = c.ReleaseLock(context.Background(), lockedItem2, dynamolock.WithDeleteLock(true))
 
 	lockedItem3, err := c2.AcquireLock(context.Background(), "spock",
 		dynamolock.WithData(data3),

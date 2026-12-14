@@ -103,7 +103,7 @@ func (c *Client) SendHeartbeat(ctx context.Context, lockItem *Lock, opts ...Send
 		err = c.retryHeartbeat(ctx, err, sho, currentRVN, targetRVN)
 		err = parseDynamoDBError(err, "already acquired lock, stopping heartbeats")
 		if errors.As(err, new(*LockNotGrantedError)) {
-			c.locks.Delete(lockItem.uniqueIdentifier())
+			c.locks.CompareAndDelete(lockItem.uniqueIdentifier(), lockItem)
 		}
 		return err
 	}

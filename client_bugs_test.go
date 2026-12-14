@@ -94,3 +94,47 @@ func TestIssue56(t *testing.T) {
 		t.Fatal("did not achieve expected count:", count)
 	}
 }
+
+func TestReleaseStaleLockKeepsHeartbeatsOfCurrentLock(t *testing.T) {
+	t.Parallel()
+	svc := dynamodb.NewFromConfig(defaultConfig(t))
+	c, err := dynamolock.New(svc,
+		"locksStaleRelease",
+		dynamolock.WithLeaseDuration(3*time.Second),
+		dynamolock.WithHeartbeatPeriod(500*time.Millisecond),
+		dynamolock.WithOwnerName("TestReleaseStaleLock"),
+		dynamolock.WithPartitionKeyName("key"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close(context.Background()) }()
+	_, _ = c.CreateTable(context.Background(), "locksStaleRelease",
+		dynamolock.WithProvisionedThroughput(&types.ProvisionedThroughput{
+			ReadCapacityUnits:  aws.Int64(5),
+			WriteCapacityUnits: aws.Int64(5),
+		}),
+		dynamolock.WithCustomPartitionKeyName("key"),
+	)
+
+	stale, err := c.AcquireLock(context.Background(), "stale-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReleaseLock(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	current, err := c.AcquireLock(context.Background(), "stale-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var condFailed *types.ConditionalCheckFailedException
+	if ok, err := c.ReleaseLock(context.Background(), stale); ok || !errors.As(err, &condFailed) {
+		t.Fatal("releasing the stale lock again: got", ok, err, "want a failed condition")
+	}
+
+	time.Sleep(5 * time.Second)
+	if current.IsExpired() {
+		t.Fatal("heartbeats of the current lock stopped after releasing a stale lock")
+	}
+}
