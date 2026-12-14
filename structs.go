@@ -47,6 +47,11 @@ type getLockOptions struct {
 	data                              []byte
 	additionalAttributes              map[string]types.AttributeValue
 	failIfLocked                      bool
+	// lastPutRVN and lastPutAt identify the most recent acquiring PutItem,
+	// whose outcome is unknown when it fails its condition (an SDK retry of
+	// a request that landed fails it).
+	lastPutRVN string
+	lastPutAt  time.Time
 }
 
 type releaseLockOptions struct {

@@ -375,6 +375,24 @@ func (c *Client) storeLock(ctx context.Context, getLockOptions *getLockOptions) 
 		return nil, err
 	}
 
+	if existingLock != nil && getLockOptions.lastPutRVN != "" &&
+		existingLock.recordVersionNumber == getLockOptions.lastPutRVN &&
+		existingLock.ownerName == c.ownerName && !existingLock.isReleased &&
+		time.Since(getLockOptions.lastPutAt) <= c.leaseDuration {
+		// Our previous PutItem landed although it reported a failed
+		// condition: the item is the one we wrote. Once its lease has run
+		// out, it is taken over like any other expired lock instead.
+		return c.registerLock(
+			getLockOptions.additionalAttributes,
+			getLockOptions.partitionKeyName,
+			getLockOptions.deleteLockOnRelease,
+			existingLock.data,
+			existingLock.recordVersionNumber,
+			getLockOptions.sessionMonitor,
+			getLockOptions.lastPutAt,
+		), nil
+	}
+
 	var newLockData []byte
 	if getLockOptions.replaceData {
 		newLockData = getLockOptions.data
@@ -410,6 +428,7 @@ func (c *Client) storeLock(ctx context.Context, getLockOptions *getLockOptions) 
 
 	// if the existing lock does not exist or exists and is released
 	if existingLock == nil || existingLock.isReleased {
+		getLockOptions.lastPutRVN, getLockOptions.lastPutAt = recordVersionNumber, time.Now()
 		l, errUpsert := c.upsertAndMonitorNewOrReleasedLock(
 			ctx,
 			getLockOptions.additionalAttributes,
@@ -451,6 +470,7 @@ func (c *Client) storeLock(ctx context.Context, getLockOptions *getLockOptions) 
 		}
 	case getLockOptions.lockTryingToBeAcquired.recordVersionNumber == existingLock.recordVersionNumber && getLockOptions.lockTryingToBeAcquired.isExpired():
 		/* If the version numbers match, then we can acquire the lock, assuming it has already expired */
+		getLockOptions.lastPutRVN, getLockOptions.lastPutAt = recordVersionNumber, time.Now()
 		l, errUpsert := c.upsertAndMonitorExpiredLock(
 			ctx,
 			getLockOptions.additionalAttributes,
@@ -565,14 +585,27 @@ func (c *Client) putLockItemAndStartSessionMonitor(
 		return nil, parseDynamoDBError(err, "cannot store lock item: lock already acquired by other client")
 	}
 
+	return c.registerLock(additionalAttributes, key, deleteLockOnRelease,
+		newLockData, recordVersionNumber, sessionMonitor, lastUpdatedTime), nil
+}
+
+func (c *Client) registerLock(
+	additionalAttributes map[string]types.AttributeValue,
+	key string,
+	deleteLockOnRelease bool,
+	data []byte,
+	recordVersionNumber string,
+	sessionMonitor *sessionMonitor,
+	lookupTime time.Time,
+) *Lock {
 	lockItem := &Lock{
 		client:               c,
 		partitionKey:         key,
-		data:                 newLockData,
+		data:                 data,
 		deleteLockOnRelease:  deleteLockOnRelease,
 		ownerName:            c.ownerName,
 		leaseDuration:        c.leaseDuration,
-		lookupTime:           lastUpdatedTime,
+		lookupTime:           lookupTime,
 		recordVersionNumber:  recordVersionNumber,
 		additionalAttributes: additionalAttributes,
 		sessionMonitor:       sessionMonitor,
@@ -580,7 +613,7 @@ func (c *Client) putLockItemAndStartSessionMonitor(
 
 	c.locks.Store(lockItem.uniqueIdentifier(), lockItem)
 	c.tryAddSessionMonitor(lockItem.uniqueIdentifier(), lockItem)
-	return lockItem, nil
+	return lockItem
 }
 
 func (c *Client) getLockFromDynamoDB(ctx context.Context, opt getLockOptions) (*Lock, error) {
