@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression v1.10.21
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.3
-	github.com/urfave/cli/v3 v3.16.2
+	github.com/urfave/cli/v3 v3.16.3
 )
 
 require (
